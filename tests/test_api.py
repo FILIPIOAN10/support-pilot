@@ -69,6 +69,25 @@ def test_the_full_refund_story_over_http(client):
     assert "RF-0001" in client.get(f"/v1/conversations/{cid}").json()["messages"][-1]["content"]
 
 
+def test_an_unfinished_approval_stays_visible_and_cannot_be_reversed_over_http(client, orders):
+    cid = client.post("/v1/chat", json={"message": "refund order 1001"}).json()["conversation_id"]
+    first = client.get("/v1/admin/approvals", headers=ADMIN).json()[0]
+    assert first["decision"] is None and first["decided_by"] is None
+
+    orders.down = True
+    failed = client.post(f"/v1/admin/approvals/{cid}", json={"decision": "approve"}, headers=ADMIN)
+    assert failed.status_code == 503 and "try again" in failed.json()["detail"]
+    waiting = client.get("/v1/admin/approvals", headers=ADMIN).json()[0]
+    assert waiting["decision"] == "approve" and waiting["decided_by"] == "maria"
+    assert client.get(f"/v1/conversations/{cid}").json()["status"] == "awaiting_approval"
+
+    orders.down = False
+    reverse = client.post(f"/v1/admin/approvals/{cid}", json={"decision": "reject"}, headers=ADMIN)
+    assert reverse.status_code == 409 and "maria" in reverse.json()["detail"]
+    done = client.post(f"/v1/admin/approvals/{cid}", json={"decision": "approve"}, headers=ADMIN)
+    assert done.status_code == 200 and "RF-0001" in done.json()["reply"]
+
+
 def test_another_customer_gets_404_for_my_conversation(client):
     cid = client.post("/v1/chat", json={"message": "hello"}).json()["conversation_id"]
     other = {"X-Customer-Id": "c-200"}

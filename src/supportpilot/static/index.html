@@ -343,6 +343,14 @@ function renderApproval(a) {
   const args = el("div", null, "args");
   args.append(el("strong", action.name + " "), el("code", JSON.stringify(action.args)));
   box.append(args);
+  if (a.decision) {  // decided, but the run failed halfway: it can only be finished, not reversed
+    box.append(el("div", `${a.decided_by} chose to ${a.decision}, but it could not be finished.`, "muted"));
+    const retry = el("button", `Retry: ${a.decision}`, "small primary");
+    retry.type = "button";
+    retry.addEventListener("click", () => decide(a.conversation_id, a.decision, "", [retry]));
+    box.append(retry);
+    return box;
+  }
   const note = el("input");
   note.placeholder = "Note for the customer (optional, used when rejecting)";
   note.maxLength = 500;

@@ -76,7 +76,7 @@ uv run python -m evals.run             # evaluation (scripted model; LLM_PROVIDE
 | POST | `/v1/chat/stream` | customer | the same, as Server-Sent Events: `start`, then `tool` / `token` while the agent works, then `done` (same fields) or `error` |
 | GET | `/v1/conversations/{id}` | customer | the visible messages (tool calls stay internal) |
 | GET | `/v1/admin/approvals` | support agent | refunds waiting for a decision, with the exact tool arguments |
-| POST | `/v1/admin/approvals/{conversation_id}` | support agent | `{"decision": "approve" \| "reject", "note": "..."}` resumes the paused agent |
+| POST | `/v1/admin/approvals/{conversation_id}` | support agent | `{"decision": "approve" \| "reject", "note": "..."}` resumes the paused agent; 503 = saved but the order system is down, send it again; 409 = the opposite decision was already taken |
 | GET | `/v1/admin/handoffs` | support agent | customers who asked for a person (the agent called `handoff_to_human`), each with its visible messages |
 | POST | `/v1/admin/handoffs/{conversation_id}/draft` | support agent | an AI-suggested reply from the conversation and the matching policies: `draft`, `sources`, `usage`. Sends nothing |
 | POST | `/v1/admin/handoffs/{conversation_id}` | support agent | `{"message": "..."}`: the colleague answers; the reply joins the agent's transcript and the agent takes over again at the next message |
@@ -107,7 +107,14 @@ Customer routes need `X-API-Key` (the shop's gateway) and `X-Customer-Id`; admin
   `request_refund`, after the human approved. Prompts persuade; code enforces.
 - **Human in the loop = a LangGraph interrupt.** The graph pauses, its state is saved in MongoDB, and an admin's decision
   resumes the *same run* - even after the process restarted. Deciding is an atomic claim (`find_one_and_update`), so
-  two admins cannot both win; a failed resume puts the approval back in the queue.
+  two admins cannot both win.
+- **A decision that fails halfway is finished, never reversed or lost.** The decision is saved before the run resumes. If
+  the order system or the model is down, or the process dies (a claim expires after 10 minutes), the approval returns to
+  the queue and only the *same* decision can be sent again: 409 for the opposite one, because the refund may already
+  exist. The run continues from its last saved step. A colleague's reply to a handoff is protected the same way.
+- **One decision = one refund.** If the model asks for several refunds in one turn, the person decides about the first
+  and the agent is told to ask again for the others. A decision is addressed to one pause by its id, so a retry can never
+  approve a refund that nobody has seen.
 - **Idempotent side effect.** The refund call carries an `Idempotency-Key` (`conversation:order`): a retry or a double
   approval returns the same refund.
 - **Calling other services safely.** Explicit connect/read timeouts, retries with exponential backoff and jitter only
@@ -120,7 +127,7 @@ Customer routes need `X-API-Key` (the shop's gateway) and `X-Customer-Id`; admin
 
 ## Tests
 
-100 tests, 95 % coverage, green in CI (lint, tests on MongoDB and Redis service containers, then the Docker image build):
+116 tests, 95 % coverage, green in CI (lint, tests on MongoDB and Redis service containers, then the Docker image build):
 breaker and retry logic, every tool (including cross-customer access), the agent loop with approve / reject /
 loop-limit / PII scenarios and a deliberately compromised model, the service against **real MongoDB and Redis**
 (Testcontainers), a restart in the middle of an approval, two admins racing (two threads, one barrier, one refund), the
@@ -171,7 +178,7 @@ the wrong port and was reported unhealthy.
 
 - Identity is a trusted-gateway header; production would verify a signed token (JWT / OIDC).
 - The default keys (`dev-gateway-key`, `dev-admin-key`) are public placeholders and nothing rejects them at startup.
-- One gated action per pause: a second refund in the same turn is not handled specially.
+- Several refunds in one turn are reviewed one after the other, and it is the model that has to ask again for the next.
 - Fixed-window rate limit (allows a burst at the window boundary).
 - The real-model evaluation is small and single-run.
 
