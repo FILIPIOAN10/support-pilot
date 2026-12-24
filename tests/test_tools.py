@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from supportpilot.resilience import ServiceUnavailable
+
 
 def run(tools, name, args, customer="c-100", thread="t1"):
     tool = next(t for t in tools if t.name == name)
@@ -80,10 +82,15 @@ def test_when_a_service_is_down_the_model_gets_a_clear_message_not_an_exception(
     for name, args in [
         ("get_order", {"order_id": "1001"}),
         ("check_refund_eligibility", {"order_id": "1001"}),
-        ("request_refund", {"order_id": "1001", "reason": "x"}),
         ("search_policies", {"question": "returns?"}),
     ]:
         assert "unavailable" in run(tools, name, args)
+
+
+def test_an_approved_refund_fails_loudly_when_the_order_system_is_down(tools, orders):
+    orders.down = True  # a polite sentence here would end the run and lose a refund that a person approved
+    with pytest.raises(ServiceUnavailable):
+        run(tools, "request_refund", {"order_id": "1001", "reason": "x"})
 
 
 def test_request_refund_tells_the_order_system_who_and_which_conversation(tools, orders):

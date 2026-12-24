@@ -49,6 +49,9 @@ class ApprovalOut(BaseModel):
     customer_id: str
     requested_at: datetime
     actions: list[ActionOut]
+    # set when the decision was taken but could not be finished: only the same decision can be sent again
+    decision: Literal["approve", "reject"] | None = None
+    decided_by: str | None = None
 
 
 class HandoffOut(BaseModel):

@@ -25,6 +25,11 @@ AWAITING_REPLY = (
     "I have sent your refund request to a colleague for approval. You will see the result in this conversation."
 )
 
+# what the model hears about the other refunds of the same turn: a person decides about one refund at a time
+ONE_AT_A_TIME = (
+    "Not decided yet: a colleague reviews one refund at a time. Call request_refund again now, for this order only."
+)
+
 
 class ConversationNotFound(Exception):
     pass
@@ -36,6 +41,14 @@ class ApprovalPending(Exception):
 
 class NothingToApprove(Exception):
     pass
+
+
+class DecisionAlreadyMade(Exception):
+    """The opposite decision was already taken and may have had its effect; it can be finished, not reversed."""
+
+    def __init__(self, decision: str, decided_by: str):
+        super().__init__(decision)
+        self.decision, self.decided_by = decision, decided_by
 
 
 class HandedOff(Exception):
@@ -173,21 +186,16 @@ class SupportService:
             yield event
 
     def decide(self, conversation_id: str, decision: str, note: str | None, admin: str) -> Outcome:
-        claim = self._store.claim_approval(conversation_id)
+        """Apply a person's decision and let the paused run continue. If that fails halfway (order system down, model
+        down, process killed) the approval returns to the queue, and the same decision can be sent again: the run
+        continues from its last saved step and the refund call is idempotent."""
+        claim = self._store.claim_approval(conversation_id, decision, note, admin)
         if claim is None:
+            waiting = self._store.pending_approval(conversation_id)
+            if waiting is not None and waiting.get("decision") not in (None, decision):
+                raise DecisionAlreadyMade(waiting["decision"], waiting["decided_by"])
             raise NothingToApprove(conversation_id)
-        customer_id = claim["customer_id"]
-        if decision == "approve":
-            resume: dict[str, Any] = {"decisions": [{"type": "approve"}]}
-        else:
-            resume = {
-                "decisions": [
-                    {
-                        "type": "reject",
-                        "message": note or "The refund was not approved.",
-                    }
-                ]
-            }
+        customer_id, admin = claim["customer_id"], claim["decided_by"]  # on a retry: whoever took the decision
         config = self._config(conversation_id, customer_id)
         config["configurable"]["approved_by"] = admin  # read by request_refund, recorded by the order system
         started = time.perf_counter()
@@ -196,28 +204,45 @@ class SupportService:
                 get_usage_metadata_callback() as usage,
                 using_attributes(session_id=conversation_id, user_id=customer_id, metadata={"approved_by": admin}),
             ):
-                result = self._agent.invoke(Command(resume=resume), config, version="v2")
+                result = self._agent.invoke(self._resume(claim), config, version="v2")
+            outcome = self._after_run(conversation_id, customer_id, result, _tokens(usage.usage_metadata), started)
         except Exception:
-            self._store.release_approval(conversation_id)  # so the decision can be retried instead of being stuck
+            self._store.release_approval(claim)
             raise
-        self._store.finish_approval(conversation_id, decision, note, admin)
-        log.info(
-            "approval conversation=%s decision=%s by=%s",
-            conversation_id,
-            decision,
-            admin,
-        )
-        return self._after_run(conversation_id, customer_id, result, _tokens(usage.usage_metadata), started)
+        self._store.finish_approval(claim)
+        log.info("approval conversation=%s decision=%s by=%s", conversation_id, decision, admin)
+        return outcome
+
+    @staticmethod
+    def _resume(claim: dict[str, Any]) -> Command:
+        """The answer to ONE pause, addressed by its id. A plain resume value would answer whatever the run asks next;
+        with the id, a retried approval can never approve a later refund that nobody has looked at."""
+        if claim["decision"] == "approve":
+            decided = {"type": "approve"}
+        else:
+            decided = {"type": "reject", "message": claim["note"] or "The refund was not approved."}
+        # the agent expects one decision per call; the person only saw the first one
+        others = [{"type": "reject", "message": ONE_AT_A_TIME}] * claim.get("postponed", len(claim["actions"]) - 1)
+        answer = {"decisions": [decided, *others]}
+        # approvals saved before pauses were recorded by id have none: they can only be answered the plain way
+        return Command(resume={claim["interrupt_id"]: answer} if "interrupt_id" in claim else answer)
 
     def reply_as_colleague(self, conversation_id: str, message: str, admin: str) -> Outcome:
         """A person answers a handed-off conversation. The reply goes into the agent's own transcript, so when the
         customer writes again the agent sees what the colleague said and the conversation simply continues."""
-        claim = self._store.claim_handoff(conversation_id, admin)
+        claim = self._store.claim_handoff(conversation_id)
         if claim is None:
             raise NothingToApprove(conversation_id)
         config = self._config(conversation_id, claim["customer_id"])
-        self._agent.update_state(config, {"messages": [AIMessage(message, name=COLLEAGUE)]})
-        self._store.touch(conversation_id, "open")
+        # one fixed message id per handoff: a reply sent again after a crash replaces the first one, never doubles it
+        reply = AIMessage(message, name=COLLEAGUE, id=f"handoff-{claim['_id']}")
+        try:
+            self._agent.update_state(config, {"messages": [reply]})
+            self._store.touch(conversation_id, "open")
+        except Exception:
+            self._store.release_handoff(claim)
+            raise
+        self._store.finish_handoff(claim, admin)
         log.info("handoff answered conversation=%s by=%s", conversation_id, admin)
         return Outcome(conversation_id, "open", message)
 
@@ -249,8 +274,8 @@ class SupportService:
             "seconds": round(time.perf_counter() - started, 2),
         }
         if result.interrupts:
-            actions = result.interrupts[0].value["action_requests"]
-            self._store.open_approval(conversation_id, customer_id, actions)
+            pause = result.interrupts[0]
+            self._store.open_approval(conversation_id, customer_id, pause.value["action_requests"], pause.id)
             self._store.touch(conversation_id, "awaiting_approval", usage)
             return Outcome(conversation_id, "awaiting_approval", AWAITING_REPLY, stats)
         reply = text_of(result.value["messages"][-1])

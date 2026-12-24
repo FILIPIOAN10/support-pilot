@@ -20,6 +20,7 @@ from supportpilot.config import Settings, get_settings
 from supportpilot.drafting import ReplyDrafter
 from supportpilot.llm import make_chat_model, make_draft_model, make_fallback_model
 from supportpilot.ratelimit import RateLimiter
+from supportpilot.resilience import ServiceUnavailable
 from supportpilot.schemas import (
     ApprovalOut,
     ChatIn,
@@ -34,6 +35,7 @@ from supportpilot.schemas import (
 from supportpilot.service import (
     ApprovalPending,
     ConversationNotFound,
+    DecisionAlreadyMade,
     HandedOff,
     NothingToApprove,
     SupportService,
@@ -195,6 +197,8 @@ def pending_approvals(_: Admin, store: Annotated[Store, Depends(get_store)]) -> 
             customer_id=a["customer_id"],
             requested_at=a["requested_at"],
             actions=[{"name": x["name"], "args": x["args"]} for x in a["actions"]],
+            decision=a.get("decision"),
+            decided_by=a.get("decided_by"),
         )
         for a in store.pending_approvals()
     ]
@@ -206,6 +210,16 @@ def decide(conversation_id: str, body: DecisionIn, admin: Admin, service: Servic
         outcome = service.decide(conversation_id, body.decision, body.note, admin)
     except NothingToApprove as e:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Nothing is waiting for approval there") from e
+    except DecisionAlreadyMade as e:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{e.decided_by} already chose to {e.decision} this refund; send the same decision to finish it",
+        ) from e
+    except ServiceUnavailable as e:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The order system is unavailable. Your decision is saved; try again in a few minutes",
+        ) from e
     return ChatOut(
         conversation_id=outcome.conversation_id,
         status=outcome.status,

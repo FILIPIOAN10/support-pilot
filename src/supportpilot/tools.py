@@ -13,7 +13,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from supportpilot.clients import DocuAskClient, OrdersClient
-from supportpilot.resilience import Conflict, ServiceUnavailable
+from supportpilot.resilience import Conflict, NotFound, ServiceUnavailable
 
 REFUND_WINDOW_DAYS = 30
 HANDOFF_TOOL = "handoff_to_human"
@@ -94,6 +94,8 @@ def build_tools(orders: OrdersClient, docuask: DocuAskClient, now=lambda: dateti
     @tool
     def request_refund(order_id: str, reason: str, config: RunnableConfig) -> str:
         """Ask for a refund of a whole order. Only after check_refund_eligibility said it is eligible. A human approves it first."""
+        # ServiceUnavailable is NOT caught, unlike in the other tools: a person has already approved this call. The run
+        # stops here with its state saved, and the approval goes back to the queue to be retried (service.decide).
         try:
             order = own_order(order_id, config)
             if order is None or not _eligibility(order, now())[0]:
@@ -111,8 +113,8 @@ def build_tools(orders: OrdersClient, docuask: DocuAskClient, now=lambda: dateti
             )
         except Conflict as e:  # the order system has the final word on money
             return f"Order {order_id} cannot be refunded: {e}."
-        except ServiceUnavailable:
-            return UNAVAILABLE
+        except NotFound:  # the order disappeared between the check and the refund: trying again cannot help
+            return f"Order {order_id} cannot be refunded."
         return json.dumps({"refund_id": refund["refund_id"], "status": refund["status"]})
 
     @tool(HANDOFF_TOOL)
